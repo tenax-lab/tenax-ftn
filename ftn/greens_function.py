@@ -177,6 +177,8 @@ def compute_greens_function(
     max_bond_dim: int = 64,
     krylov_dim: int = 20,
     esprit_tol: float = 1e-5,
+    method: str = "esprit",
+    eta: float = 0.05,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute the retarded Green's function and spectral function.
 
@@ -239,10 +241,14 @@ def compute_greens_function(
     complex_dt_gt = np.exp(-1j * complex_angle) * dt   # for G>
     complex_dt_lt = np.exp(+1j * complex_angle) * dt   # for G<
 
+    # Workaround: Tenax 1-site TDVP evolves by dt/2 per step (boundary bug).
+    # Pass 2*dt to compensate.
+    _tdvp_dt_factor = 2.0
+
     # --- G>(t): evolve psi_cd with exp(-iHz), z = exp(-i*alpha)*t ---
     tdvp_config_gt = TDVPConfig(
         mode="1site",
-        dt=complex_dt_gt,
+        dt=complex_dt_gt * _tdvp_dt_factor,
         time_type="real",
         num_steps=1,
         max_bond_dim=max_bond_dim,
@@ -262,7 +268,7 @@ def compute_greens_function(
     # --- G<(t): evolve psi_c with exp(+iHz*), z* = exp(+i*alpha)*t ---
     tdvp_config_lt = TDVPConfig(
         mode="1site",
-        dt=-complex_dt_lt,
+        dt=-complex_dt_lt * _tdvp_dt_factor,
         time_type="real",
         num_steps=1,
         max_bond_dim=max_bond_dim,
@@ -279,56 +285,41 @@ def compute_greens_function(
         if step < n_steps:
             evolved_c = tdvp_step(evolved_c, mpo, tdvp_config_lt)
 
-    # ESPRIT fit on contour signals, parametrized by t_k = k*dt
-    poles_gt, weights_gt = esprit_fit(
-        G_greater, dt, tol=esprit_tol, filter_growing=False
-    )
-    poles_lt, weights_lt = esprit_fit(
-        G_lesser, dt, tol=esprit_tol, filter_growing=False
-    )
-
-    # Reconstruct G^R(t) on the real axis from ESPRIT poles.
-    # The ESPRIT poles xi_l encode the physical frequencies:
-    #   For G>: xi_l = -i * omega_n * exp(-i*alpha), so on the real axis
-    #     the pole becomes xi_phys = -i * omega_n (purely imaginary, decays with broadening)
-    #     i.e., xi_phys = xi_l * exp(+i*alpha)
-    #   For G<: xi_l = +i * epsilon_n * exp(+i*alpha), xi_phys = xi_l * exp(-i*alpha)
-    #
-    # G^R(t) = sum_l C_l^> exp(xi_l^> * exp(+i*alpha) * t)
-    #        + sum_l C_l^< exp(xi_l^< * exp(-i*alpha) * t)
-
-    # Reconstruct G^R(t) on a fine real-time grid and Fourier transform
-    T_max = n_steps * dt
-    n_fine = max(4 * n_steps, 200)
-    t_fine = np.linspace(0, T_max, n_fine + 1)
-
-    GR_t = np.zeros(n_fine + 1, dtype=np.complex128)
-
-    # G> contribution (rotated to real axis)
-    for l in range(len(poles_gt)):
-        xi_phys = poles_gt[l] * np.exp(1j * complex_angle)
-        GR_t += weights_gt[l] * np.exp(xi_phys * t_fine)
-
-    # G< contribution (rotated to real axis)
-    for l in range(len(poles_lt)):
-        xi_phys = poles_lt[l] * np.exp(-1j * complex_angle)
-        GR_t += weights_lt[l] * np.exp(xi_phys * t_fine)
-
-    # Damped Fourier transform: G^R(omega) = int_0^T e^{i*omega*t} G^R(t) e^{-eta*t} dt
-    eta = 2.0 / T_max
-    dt_fine = t_fine[1] - t_fine[0]
-
     omega = np.linspace(omega_min, omega_max, n_omega)
-    G_R_omega = np.zeros(n_omega, dtype=np.complex128)
 
-    for i_w in range(n_omega):
-        integrand = np.exp(1j * omega[i_w] * t_fine - eta * t_fine) * GR_t
-        G_R_omega[i_w] = dt_fine * np.sum(integrand)
+    if method == "direct":
+        # Direct numerical Fourier transform of G^R(t) = G>(t) + G<(t)
+        # Works best with real-time evolution (complex_angle=0)
+        GR_t = G_greater + G_lesser
+        t_arr = np.arange(n_steps + 1) * dt
+        G_R_omega = np.zeros(n_omega, dtype=np.complex128)
+        for iw, w in enumerate(omega):
+            G_R_omega[iw] = dt * np.sum(np.exp(1j * (w + 1j * eta) * t_arr) * GR_t)
 
-    # Spectral function: A(omega) = -1/pi * Im G^R(omega)
+    elif method == "esprit":
+        # ESPRIT fit on contour signals + Lehmann representation
+        poles_gt, weights_gt = esprit_fit(
+            G_greater, dt, tol=esprit_tol, filter_growing=False
+        )
+        poles_lt, weights_lt = esprit_fit(
+            G_lesser, dt, tol=esprit_tol, filter_growing=False
+        )
+
+        # Rotate poles to real axis and use analytic Lehmann representation:
+        # G^R(omega) = sum_l i*C_l / (omega + i*eta - i*xi_phys_l)
+        G_R_omega = np.zeros(n_omega, dtype=np.complex128)
+
+        for l in range(len(poles_gt)):
+            xi_phys = poles_gt[l] * np.exp(1j * complex_angle)
+            G_R_omega += 1j * weights_gt[l] / (omega + 1j * eta - 1j * xi_phys)
+
+        for l in range(len(poles_lt)):
+            xi_phys = poles_lt[l] * np.exp(-1j * complex_angle)
+            G_R_omega += 1j * weights_lt[l] / (omega + 1j * eta - 1j * xi_phys)
+    else:
+        raise ValueError(f"Unknown method: {method!r}. Use 'direct' or 'esprit'.")
+
     A_omega = -1.0 / np.pi * G_R_omega.imag
-
-    # Ensure non-negative (small numerical noise can cause tiny negatives)
     A_omega = np.maximum(A_omega, 0.0)
 
     return omega, A_omega
