@@ -1,0 +1,15 @@
+[project]
+name = "ftn"
+version = "0.1.0"
+description = "Fork Tensor Network impurity solver"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "tenax-tn>=0.1.0",
+    "scipy>=1.14.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
