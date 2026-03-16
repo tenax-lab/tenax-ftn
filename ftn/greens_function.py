@@ -241,15 +241,11 @@ def compute_greens_function(
     complex_dt_gt = np.exp(-1j * complex_angle) * dt   # for G>
     complex_dt_lt = np.exp(+1j * complex_angle) * dt   # for G<
 
-    # Workaround: Tenax 1-site TDVP evolves by dt/2 per step (boundary bug).
-    # Pass 2*dt to compensate.
-    _tdvp_dt_factor = 2.0
-
     # --- G>(t): evolve psi_cd with exp(-iHz), z = exp(-i*alpha)*t ---
     tdvp_config_gt = TDVPConfig(
         mode="1site",
-        dt=complex_dt_gt * _tdvp_dt_factor,
-        time_type="real",
+        dt=complex(complex_dt_gt),
+        time_type="complex",
         num_steps=1,
         max_bond_dim=max_bond_dim,
         krylov_dim=krylov_dim,
@@ -268,8 +264,8 @@ def compute_greens_function(
     # --- G<(t): evolve psi_c with exp(+iHz*), z* = exp(+i*alpha)*t ---
     tdvp_config_lt = TDVPConfig(
         mode="1site",
-        dt=-complex_dt_lt * _tdvp_dt_factor,
-        time_type="real",
+        dt=complex(-complex_dt_lt),
+        time_type="complex",
         num_steps=1,
         max_bond_dim=max_bond_dim,
         krylov_dim=krylov_dim,
