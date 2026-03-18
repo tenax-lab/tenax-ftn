@@ -143,47 +143,122 @@ def _total_energy(spine, chains, H, n_ch, n_bath):
     """Compute total energy <ψ|H|ψ>/<ψ|ψ>.
 
     H = H_spine + Σ_α H_chain_α. Each contribution computed separately.
+    Does NOT assume canonical form at any site.
     """
     from ftn.fork_env import _update_spine_left_env
 
     bath_tms = [_bath_tm(chains[a]) for a in range(n_ch)]
 
-    # Spine energy: contract spine with spine MPO + bath TMs
+    # --- Spine energy: full contraction with spine MPO ---
     L_spine = jnp.ones((1, H.spine_mpo[0].shape[0], 1))
     for i in range(n_ch):
         pos = "left" if i == 0 else ("right" if i == n_ch - 1 else "interior")
         L_spine = _update_spine_left_env(L_spine, spine[i], H.spine_mpo[i], bath_tms[i], position=pos)
     e_spine = float(L_spine.ravel()[0].real)
 
-    # Chain energies: each chain contributes through its impurity + bath sites
+    # --- Chain energies: use full spine norm envs (no MPO) ---
+    # Build "norm left envs" along spine (identity MPO = just overlap)
+    norm_l_envs = _build_norm_spine_left_envs(spine, bath_tms, n_ch)
+    norm_r_envs = _build_norm_spine_right_envs(spine, bath_tms, n_ch)
+
     e_chains = 0.0
     for alpha in range(n_ch):
-        sce = compute_spine_chain_env(spine[alpha], H.chain_mpos[alpha][0])
-        L_chain = sce
+        # Contract impurity with spine norm envs AND chain MPO
+        L_chain = _spine_chain_env_full(
+            spine[alpha], H.chain_mpos[alpha][0],
+            norm_l_envs[alpha], norm_r_envs[alpha], alpha, n_ch
+        )
         for j in range(n_bath):
             L_chain = update_chain_left_env(L_chain, chains[alpha][j], H.chain_mpos[alpha][j + 1])
         e_chains += float(L_chain.ravel()[0].real)
 
-    # Norm
-    L_norm = jnp.ones((1, 1))
+    # --- Norm ---
+    norm_sq = float(norm_l_envs[n_ch].ravel()[0].real) if n_ch > 0 else 1.0
+    # Actually norm_l_envs[n_ch] doesn't exist. Use the spine norm contraction:
+    norm_sq = _compute_norm(spine, bath_tms, n_ch)
+
+    return (e_spine + e_chains) / max(norm_sq, 1e-30)
+
+
+def _build_norm_spine_left_envs(spine, bath_tms, n_ch):
+    """Spine overlap left envs (no MPO). Shape: (χ, χ)."""
+    envs = [jnp.ones((1, 1))]
     for i in range(n_ch):
         S = spine[i]
         tm = bath_tms[i]
+        L = envs[-1]
         if i == 0:
             if S.ndim == 3:
-                L_norm = jnp.einsum("prb,bB,pRB->rR", S, tm, jnp.conj(S))
+                new = jnp.einsum("prb,bB,pRB->rR", S, tm, jnp.conj(S))
             else:
-                L_norm = jnp.einsum("db,bB,dB->", S, tm, jnp.conj(S)).reshape(1, 1)
-        elif i == n_ch - 1:
-            if S.ndim == 3:
-                L_norm = jnp.einsum("lL,lpb,bB,LpB->", L_norm, S, tm, jnp.conj(S)).reshape(1, 1)
-            else:
-                L_norm = jnp.einsum("lL,lprb,bB,LpRB->", L_norm, S, tm, jnp.conj(S)).reshape(1, 1)
+                new = jnp.einsum("db,bB,dB->", S, tm, jnp.conj(S)).reshape(1, 1)
+        elif S.ndim == 3:
+            # Right endpoint
+            new = jnp.einsum("lL,lpb,bB,LpB->", L, S, tm, jnp.conj(S)).reshape(1, 1)
         else:
-            L_norm = jnp.einsum("lL,lprb,bB,LpRB->rR", L_norm, S, tm, jnp.conj(S))
+            new = jnp.einsum("lL,lprb,bB,LpRB->rR", L, S, tm, jnp.conj(S))
+        envs.append(new)
+    return envs  # length n_ch + 1
 
-    norm_sq = float(L_norm.ravel()[0].real)
-    return (e_spine + e_chains) / max(norm_sq, 1e-30)
+
+def _build_norm_spine_right_envs(spine, bath_tms, n_ch):
+    """Spine overlap right envs (no MPO). Shape: (χ, χ)."""
+    envs = [None] * (n_ch + 1)
+    envs[n_ch] = jnp.ones((1, 1))
+    for i in range(n_ch - 1, -1, -1):
+        S = spine[i]
+        tm = bath_tms[i]
+        R = envs[i + 1]
+        if i == n_ch - 1:
+            if S.ndim == 3:
+                new = jnp.einsum("lpb,bB,LpB,rR->lL", S, tm, jnp.conj(S), R)
+            else:
+                new = jnp.einsum("db,bB,dB,rR->", S, tm, jnp.conj(S), R).reshape(1, 1)
+        elif i == 0:
+            if S.ndim == 3:
+                new = jnp.einsum("prb,bB,pRB,rR->", S, tm, jnp.conj(S), R).reshape(1, 1)
+            else:
+                new = jnp.einsum("db,bB,dB->", S, tm, jnp.conj(S)).reshape(1, 1)
+        else:
+            new = jnp.einsum("lprb,bB,LpRB,rR->lL", S, tm, jnp.conj(S), R)
+        envs[i] = new
+    return envs
+
+
+def _spine_chain_env_full(S, W_chain_imp, norm_L, norm_R, alpha, n_ch):
+    """Compute chain left env at impurity, using full spine norm envs.
+
+    Unlike compute_spine_chain_env, this does NOT assume spine-isometry.
+    It explicitly contracts with the spine norm environments.
+
+    Returns: (χ_bath, w_chain, χ_bath) chain left env.
+    """
+    W = W_chain_imp[0, :, :, :]  # (d_ket, d_bra, w_chain_r)
+
+    if S.ndim == 4:
+        # Interior: S[spine_l, d, spine_r, bath]
+        return jnp.einsum(
+            "lL,rR,lpdg,pxw,LxRh->gwh",
+            norm_L, norm_R, S, W, jnp.conj(S)
+        )
+    elif alpha == 0:
+        # Left endpoint: S[d, spine_r, bath]
+        return jnp.einsum(
+            "rR,prg,pxw,xRh->gwh",
+            norm_R, S, W, jnp.conj(S)
+        )
+    else:
+        # Right endpoint: S[spine_l, d, bath]
+        return jnp.einsum(
+            "lL,lpg,pxw,Lxh->gwh",
+            norm_L, S, W, jnp.conj(S)
+        )
+
+
+def _compute_norm(spine, bath_tms, n_ch):
+    """Compute <ψ|ψ> via full spine contraction."""
+    envs = _build_norm_spine_left_envs(spine, bath_tms, n_ch)
+    return float(envs[-1].ravel()[0].real)
 
 
 def _right_canonicalize_fork(spine, chains, n_ch, n_bath):
