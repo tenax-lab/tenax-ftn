@@ -217,95 +217,104 @@ def build_bath_transfer_matrices(ftps):
 # Spine environments
 # ---------------------------------------------------------------------------
 
-def _update_spine_left_env(L, S, W, tm):
+def _update_spine_left_env(L, S, W, tm, position=None):
     """Update spine left environment by absorbing one impurity site.
 
     L  : (chi_bra, w, chi_ket) or (1, 1, 1) at boundary.
     S  : impurity raw array (rank 2, 3, or 4).
     W  : spine MPO tensor (w_l, d_ket, d_bra, w_r).
     tm : bath transfer matrix (chi_bath, chi_bath) for this channel.
+    position : "left", "right", "interior", or None (auto-detect).
 
-    Returns new left env of shape (chi_spine_r_bra, w_r, chi_spine_r_ket)
-    where chi_spine_r is the right spine bond dim (1 if endpoint).
+    Returns new left env of shape (chi_spine_r_bra, w_r, chi_spine_r_ket).
     """
     ndim = S.ndim
-    if ndim == 2:
-        # Degenerate single-site: S[d, bath]
-        # L'[1, w', 1] = sum L[1,w,1] * S[d',b1] * W[w,d,d',w'] * S[d,b2] * tm[b1,b2]
-        return jnp.einsum(
-            "iwj,qm,wpqx,pn,mn->x", L, S, W, S, tm
-        ).reshape(1, -1, 1)
-    elif ndim == 3:
+
+    if position is None:
         d = W.shape[1]
-        # Determine if left endpoint: S[d, spine_r, bath] or right endpoint: S[spine_l, d, bath]
-        if S.shape[0] == d and (S.shape[1] != d or L.shape[0] == 1):
-            # Left endpoint: S[d, spine_r, bath]
-            # L is (1, w, 1).
-            # L'[r_bra, w', r_ket] = sum L[1,w,1] * S[d',r_bra,b1] * W[w,d,d',w'] * S[d,r_ket,b2] * tm[b1,b2]
-            return jnp.einsum(
-                "iwj,qkm,wpqx,pln,mn->kxl", L, S, W, S, tm
-            )
-        else:
-            # Right endpoint: S[spine_l, d, bath]
-            # L'[1, w', 1] (no right spine bond)
-            # L'[w'] = sum L[l1,w,l2] * S[l1,d',b1] * W[w,d,d',w'] * S[l2,d,b2] * tm[b1,b2]
-            return jnp.einsum(
-                "iwj,iqm,wpqx,jpn,mn->x", L, S, W, S, tm
-            ).reshape(1, -1, 1)
-    elif ndim == 4:
-        # Interior: S[spine_l, d, spine_r, bath]
-        # L'[r_bra, w', r_ket] = sum L[l1,w,l2] * S[l1,d',r1,b1] * W[w,d,d',w'] * S[l2,d,r2,b2] * tm[b1,b2]
+        if ndim == 2:
+            position = "single"
+        elif ndim == 4:
+            position = "interior"
+        elif ndim == 3:
+            if L.shape[0] == 1:
+                position = "left"
+            elif S.shape[0] == d and S.shape[1] != d:
+                position = "left"
+            else:
+                position = "right"
+
+    if position == "single":
         return jnp.einsum(
-            "iwj,iqkm,wpqx,jpln,mn->kxl", L, S, W, S, tm
+            "iwj,qm,wpqx,pn,mn->x", L, S, W, jnp.conj(S), tm
+        ).reshape(1, -1, 1)
+    elif position == "left":
+        # Left endpoint: S[d, spine_r, bath]
+        return jnp.einsum(
+            "iwj,qkm,wpqx,pln,mn->kxl", L, S, W, jnp.conj(S), tm
+        )
+    elif position == "right":
+        # Right endpoint: S[spine_l, d, bath]
+        return jnp.einsum(
+            "iwj,iqm,wpqx,jpn,mn->x", L, S, W, jnp.conj(S), tm
+        ).reshape(1, -1, 1)
+    elif position == "interior":
+        # Interior: S[spine_l, d, spine_r, bath]
+        return jnp.einsum(
+            "iwj,iqkm,wpqx,jpln,mn->kxl", L, S, W, jnp.conj(S), tm
         )
     else:
-        raise ValueError(f"Unexpected rank {ndim}")
+        raise ValueError(f"Unexpected position {position!r}")
 
 
-def _update_spine_right_env(R, S, W, tm):
+def _update_spine_right_env(R, S, W, tm, position=None):
     """Update spine right environment by absorbing one impurity site.
 
     R  : (chi_bra, w, chi_ket) or (1, 1, 1) at boundary.
     S  : impurity raw array (rank 2, 3, or 4).
+    position : "left", "right", "interior", or None (auto-detect).
     W  : spine MPO tensor (w_l, d_ket, d_bra, w_r).
     tm : bath transfer matrix (chi_bath, chi_bath) for this channel.
 
     Returns new right env of shape (chi_spine_l_bra, w_l, chi_spine_l_ket).
     """
     ndim = S.ndim
-    if ndim == 2:
+
+    # Determine position if not given
+    if position is None:
+        d = W.shape[1]
+        if ndim == 2:
+            position = "single"
+        elif ndim == 4:
+            position = "interior"
+        elif ndim == 3:
+            # Heuristic: if first axis == d and not spine-like, it's left endpoint
+            if R.shape[0] == 1:
+                position = "left"
+            elif S.shape[0] == d and S.shape[1] != d:
+                position = "left"
+            else:
+                position = "right"
+
+    if position == "single":
         # Degenerate: S[d, bath]
         return jnp.einsum(
-            "kxl,qm,wpqx,pn,mn->w", R, S, W, S, tm
+            "kxl,qm,wpqx,pn,mn->w", R, S, W, jnp.conj(S), tm
         ).reshape(1, -1, 1)
-    elif ndim == 3:
-        d = W.shape[1]
-        # Right endpoint: S[spine_l, d, bath]  or  Left endpoint: S[d, spine_r, bath]
-        if S.shape[0] != d or (S.shape[0] == d and R.shape[0] == 1):
-            if S.shape[0] != d:
-                # Right endpoint: S[spine_l, d, bath]
-                # R is (1, w', 1).
-                # R'[l_bra, w, l_ket] = sum R[1,x,1] * S[l1,d',b1] * W[w,d,d',x] * S[l2,d,b2] * tm[b1,b2]
-                return jnp.einsum(
-                    "kxl,iqm,wpqx,jpn,mn->iwj", R, S, W, S, tm
-                )
-            else:
-                # Left endpoint: S[d, spine_r, bath], R has spine_r indices
-                # R'[1, w, 1] (no left spine bond)
-                return jnp.einsum(
-                    "kxl,qkm,wpqx,pln,mn->w", R, S, W, S, tm
-                ).reshape(1, -1, 1)
-        else:
-            # Could be right endpoint if dims match
-            # Right endpoint: S[spine_l, d, bath]
-            return jnp.einsum(
-                "kxl,iqm,wpqx,jpn,mn->iwj", R, S, W, S, tm
-            )
-    elif ndim == 4:
-        # Interior: S[spine_l, d, spine_r, bath]
-        # R'[l_bra, w, l_ket] = sum R[r1,x,r2] * S[l1,d',r1,b1] * W[w,d,d',x] * S[l2,d,r2,b2] * tm[b1,b2]
+    elif position == "left":
+        # Left endpoint: S[d, spine_r, bath]
         return jnp.einsum(
-            "kxl,iqkm,wpqx,jpln,mn->iwj", R, S, W, S, tm
+            "kxl,qkm,wpqx,pln,mn->w", R, S, W, jnp.conj(S), tm
+        ).reshape(1, -1, 1)
+    elif position == "right":
+        # Right endpoint: S[spine_l, d, bath]
+        return jnp.einsum(
+            "kxl,iqm,wpqx,jpn,mn->iwj", R, S, W, jnp.conj(S), tm
+        )
+    elif ndim == 4 or position == "interior":
+        # Interior: S[spine_l, d, spine_r, bath]
+        return jnp.einsum(
+            "kxl,iqkm,wpqx,jpln,mn->iwj", R, S, W, jnp.conj(S), tm
         )
     else:
         raise ValueError(f"Unexpected rank {ndim}")
@@ -333,8 +342,9 @@ def build_spine_left_envs(spine_arrays, spine_mpo, tms):
     for alpha in range(n):
         l_envs[alpha] = L
         if alpha < n - 1:
+            pos = "left" if alpha == 0 else ("right" if alpha == n - 1 else "interior")
             L = _update_spine_left_env(
-                L, spine_arrays[alpha], spine_mpo[alpha], tms[alpha]
+                L, spine_arrays[alpha], spine_mpo[alpha], tms[alpha], position=pos
             )
     return l_envs
 
@@ -358,8 +368,9 @@ def build_spine_right_envs(spine_arrays, spine_mpo, tms):
     for alpha in range(n - 1, -1, -1):
         r_envs[alpha] = R
         if alpha > 0:
+            pos = "left" if alpha == 0 else ("right" if alpha == n - 1 else "interior")
             R = _update_spine_right_env(
-                R, spine_arrays[alpha], spine_mpo[alpha], tms[alpha]
+                R, spine_arrays[alpha], spine_mpo[alpha], tms[alpha], position=pos
             )
     return r_envs
 

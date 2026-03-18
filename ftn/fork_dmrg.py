@@ -151,7 +151,8 @@ def _total_energy(spine, chains, H, n_ch, n_bath):
     # Spine energy: contract spine with spine MPO + bath TMs
     L_spine = jnp.ones((1, H.spine_mpo[0].shape[0], 1))
     for i in range(n_ch):
-        L_spine = _update_spine_left_env(L_spine, spine[i], H.spine_mpo[i], bath_tms[i])
+        pos = "left" if i == 0 else ("right" if i == n_ch - 1 else "interior")
+        L_spine = _update_spine_left_env(L_spine, spine[i], H.spine_mpo[i], bath_tms[i], position=pos)
     e_spine = float(L_spine.ravel()[0].real)
 
     # Chain energies: each chain contributes through its impurity + bath sites
@@ -273,34 +274,98 @@ def fork_dmrg(ftps: FTPS, H: ForkHamiltonian, config: ForkDMRGConfig) -> ForkDMR
 
 
 def _do_sweep(spine, chains, H, n_ch, n_bath, config, direction="right"):
-    """One directional sweep over the fork.
+    """One directional sweep with incremental spine environments.
 
-    direction="right": alpha 0→2M-1, chains sweep inward, spine moves right
-    direction="left":  alpha 2M-1→0, chains sweep outward, spine moves left
+    direction="right": alpha 0→2M-1, chains inward, spine right
+    direction="left":  alpha 2M-1→0, chains outward, spine left
     """
-    last_energy = 0.0
-    alpha_range = range(n_ch) if direction == "right" else range(n_ch - 1, -1, -1)
+    from ftn.fork_env import _update_spine_left_env, _update_spine_right_env
 
-    for alpha in alpha_range:
-        chain_mpo = H.chain_mpos[alpha]
+    # Pre-build bath TMs for all channels (cheap)
+    bath_tms = [_bath_tm(chains[a]) for a in range(n_ch)]
 
-        # --- Sweep bath chain ---
-        last_energy = _sweep_chain(
-            spine, chains, alpha, chain_mpo, H, n_ch, n_bath, config, direction
-        )
+    if direction == "right":
+        # Pre-build spine RIGHT envs (from the un-optimized state)
+        spine_r_envs = build_spine_right_envs(spine, H.spine_mpo, bath_tms)
+        # Incremental spine left env, starting trivial
+        w_left = H.spine_mpo[0].shape[0]
+        spine_l_env = jnp.ones((1, w_left, 1))
 
-        # --- Optimize impurity ---
-        last_energy = _optimize_impurity(
-            spine, chains, alpha, H, n_ch, n_bath, config
-        )
+        for alpha in range(n_ch):
+            chain_mpo = H.chain_mpos[alpha]
 
-        # --- QR: move center along spine ---
-        if direction == "right" and alpha < n_ch - 1:
-            _move_spine_right(spine, alpha, n_ch)
-        elif direction == "left" and alpha > 0:
-            _move_spine_left(spine, alpha, n_ch)
+            # --- Sweep bath chain inward ---
+            _sweep_chain(spine, chains, alpha, chain_mpo, H, n_ch, n_bath, config, direction)
 
-    return last_energy
+            # Update bath TM for this channel (chain was modified by sweep)
+            bath_tms[alpha] = _bath_tm(chains[alpha])
+
+            # --- Optimize impurity ---
+            S = spine[alpha]
+            R_spine = spine_r_envs[alpha]
+
+            # Build R_bath: contract chain[0] with chain right envs
+            chain_r_envs = build_chain_right_envs(chains[alpha], chain_mpo)
+            R_bath = update_chain_right_env(chain_r_envs[0], chains[alpha][0], chain_mpo[1])
+
+            def mv(v, _s=S.shape, _Ls=spine_l_env, _Ws=H.spine_mpo[alpha],
+                   _Rs=R_spine, _Wc=chain_mpo[0], _Rb=R_bath):
+                return impurity_matvec(v, _s, _Ls, _Ws, _Rs, _Wc, _Rb)
+
+            energy, gs = _lanczos_ground(mv, S.ravel(), config.lanczos_max_iter, config.lanczos_tol)
+            spine[alpha] = gs.reshape(S.shape)
+
+            # --- QR: move center to spine right ---
+            if alpha < n_ch - 1:
+                _move_spine_right(spine, alpha, n_ch)
+
+            # Update spine left env (using the optimized+QR'd tensor)
+            pos = "left" if alpha == 0 else ("right" if alpha == n_ch - 1 else "interior")
+            spine_l_env = _update_spine_left_env(
+                spine_l_env, spine[alpha], H.spine_mpo[alpha], bath_tms[alpha], position=pos
+            )
+
+    else:  # direction == "left"
+        # Pre-build spine LEFT envs
+        spine_l_envs = build_spine_left_envs(spine, H.spine_mpo, bath_tms)
+        # Incremental spine right env
+        w_right = H.spine_mpo[-1].shape[3]
+        spine_r_env = jnp.ones((1, w_right, 1))
+
+        for alpha in range(n_ch - 1, -1, -1):
+            chain_mpo = H.chain_mpos[alpha]
+
+            # --- Sweep bath chain outward ---
+            _sweep_chain(spine, chains, alpha, chain_mpo, H, n_ch, n_bath, config, direction)
+
+            # Update bath TM
+            bath_tms[alpha] = _bath_tm(chains[alpha])
+
+            # --- Optimize impurity ---
+            S = spine[alpha]
+            L_spine = spine_l_envs[alpha]
+
+            chain_r_envs = build_chain_right_envs(chains[alpha], chain_mpo)
+            R_bath = update_chain_right_env(chain_r_envs[0], chains[alpha][0], chain_mpo[1])
+
+            def mv(v, _s=S.shape, _Ls=L_spine, _Ws=H.spine_mpo[alpha],
+                   _Rs=spine_r_env, _Wc=chain_mpo[0], _Rb=R_bath):
+                return impurity_matvec(v, _s, _Ls, _Ws, _Rs, _Wc, _Rb)
+
+            energy, gs = _lanczos_ground(mv, S.ravel(), config.lanczos_max_iter, config.lanczos_tol)
+            spine[alpha] = gs.reshape(S.shape)
+
+            # --- QR: move center to spine left ---
+            if alpha > 0:
+                _move_spine_left(spine, alpha, n_ch)
+
+            # Update spine right env
+            pos = "left" if alpha == 0 else ("right" if alpha == n_ch - 1 else "interior")
+            spine_r_env = _update_spine_right_env(
+                spine_r_env, spine[alpha], H.spine_mpo[alpha], bath_tms[alpha], position=pos
+            )
+
+    return
 
 
 def _sweep_chain(spine, chains, alpha, chain_mpo, H, n_ch, n_bath, config, direction):
