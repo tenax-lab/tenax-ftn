@@ -1,0 +1,6 @@
+{
+  "enabledPlugins": {
+    "tenax-toolkit@tenax-marketplace": true,
+    "superpowers@claude-plugins-official": true
+  }
+}
