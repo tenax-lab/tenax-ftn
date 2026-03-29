@@ -139,126 +139,103 @@ def _qr_right(A):
 # Main DMRG driver                                                     #
 # ------------------------------------------------------------------ #
 
+def _identity_mpo(W):
+    """Create identity MPO tensor matching the physical dimension of W."""
+    d = W.shape[1]
+    return np.eye(d).reshape(1, d, d, 1)
+
+
+def _spine_position(alpha, n_ch):
+    """Return spine position label for site alpha."""
+    if n_ch == 1:
+        return "single"
+    if alpha == 0:
+        return "left"
+    if alpha == n_ch - 1:
+        return "right"
+    return "interior"
+
+
+def _spine_chain_env_with_norm(S, W_chain_imp, L_norm, R_norm, alpha, n_ch):
+    """Compute chain left env at impurity using full spine norm envs.
+
+    Unlike compute_spine_chain_env, does NOT assume spine is isometric.
+    Contracts spine norm environments to properly close the spine bonds.
+
+    Output convention matches update_chain_left_env: L[first, w, third]
+    where first connects to the B copy whose physical → d_ket (W index 1),
+    and third connects to the B copy whose physical → d_bra (W index 2).
+
+    Returns: (chi_bath, w_chain_r, chi_bath)
+    """
+    W = W_chain_imp[0]  # squeeze w_l=1: (d_ket, d_bra, w_chain_r)
+    Ln = L_norm[:, 0, :]  # (S_side, conj_S_side)
+    Rn = R_norm[:, 0, :]  # (S_side, conj_S_side)
+
+    pos = _spine_position(alpha, n_ch)
+    if pos == "single":
+        # S[d, bath]
+        return jnp.einsum("qb,pqx,pc->cxb", S, W, S)
+    elif pos == "left":
+        # S[d, spine_r, bath]
+        return jnp.einsum("kl,qkb,pqx,plc->cxb", Rn, S, W, S)
+    elif pos == "right":
+        # S[spine_l, d, bath]
+        return jnp.einsum("ij,iqb,pqx,jpc->cxb", Ln, S, W, S)
+    else:
+        # Interior: S[spine_l, d, spine_r, bath]
+        return jnp.einsum("ij,kl,iqkb,pqx,jplc->cxb", Ln, Rn, S, W, S)
+
+
 def _total_energy(spine, chains, H, n_ch, n_bath):
     """Compute total energy <ψ|H|ψ>/<ψ|ψ>.
 
-    H = H_spine + Σ_α H_chain_α. Each contribution computed separately.
-    Does NOT assume canonical form at any site.
+    H = H_spine + Σ_α H_chain_α. Each piece contracted separately.
+    Does NOT assume canonical form at any site.  Norm environments are
+    built by reusing _update_spine_left/right_env with identity MPOs.
     """
-    from ftn.fork_env import _update_spine_left_env
+    from ftn.fork_env import _update_spine_left_env, _update_spine_right_env
 
     bath_tms = [_bath_tm(chains[a]) for a in range(n_ch)]
 
-    # --- Spine energy: full contraction with spine MPO ---
-    L_spine = jnp.ones((1, H.spine_mpo[0].shape[0], 1))
+    # --- Spine energy: full left-to-right contraction with spine MPO ---
+    L = jnp.ones((1, 1, 1))
     for i in range(n_ch):
-        pos = "left" if i == 0 else ("right" if i == n_ch - 1 else "interior")
-        L_spine = _update_spine_left_env(L_spine, spine[i], H.spine_mpo[i], bath_tms[i], position=pos)
-    e_spine = float(L_spine.ravel()[0].real)
+        pos = _spine_position(i, n_ch)
+        L = _update_spine_left_env(
+            L, spine[i], H.spine_mpo[i], bath_tms[i], position=pos)
+    e_spine = float(L.ravel()[0].real)
 
-    # --- Chain energies: use full spine norm envs (no MPO) ---
-    # Build "norm left envs" along spine (identity MPO = just overlap)
-    norm_l_envs = _build_norm_spine_left_envs(spine, bath_tms, n_ch)
-    norm_r_envs = _build_norm_spine_right_envs(spine, bath_tms, n_ch)
+    # --- Norm environments (identity MPO along spine) ---
+    id_mpos = [_identity_mpo(H.spine_mpo[i]) for i in range(n_ch)]
 
+    norm_l = [jnp.ones((1, 1, 1))]
+    for i in range(n_ch):
+        pos = _spine_position(i, n_ch)
+        norm_l.append(_update_spine_left_env(
+            norm_l[-1], spine[i], id_mpos[i], bath_tms[i], position=pos))
+
+    norm_r = [None] * (n_ch + 1)
+    norm_r[n_ch] = jnp.ones((1, 1, 1))
+    for i in range(n_ch - 1, -1, -1):
+        pos = _spine_position(i, n_ch)
+        norm_r[i] = _update_spine_right_env(
+            norm_r[i + 1], spine[i], id_mpos[i], bath_tms[i], position=pos)
+
+    norm_sq = float(norm_l[n_ch].ravel()[0].real)
+
+    # --- Chain energies ---
     e_chains = 0.0
     for alpha in range(n_ch):
-        # Contract impurity with spine norm envs AND chain MPO
-        L_chain = _spine_chain_env_full(
+        sce = _spine_chain_env_with_norm(
             spine[alpha], H.chain_mpos[alpha][0],
-            norm_l_envs[alpha], norm_r_envs[alpha], alpha, n_ch
-        )
+            norm_l[alpha], norm_r[alpha + 1], alpha, n_ch)
         for j in range(n_bath):
-            L_chain = update_chain_left_env(L_chain, chains[alpha][j], H.chain_mpos[alpha][j + 1])
-        e_chains += float(L_chain.ravel()[0].real)
-
-    # --- Norm ---
-    norm_sq = float(norm_l_envs[n_ch].ravel()[0].real) if n_ch > 0 else 1.0
-    # Actually norm_l_envs[n_ch] doesn't exist. Use the spine norm contraction:
-    norm_sq = _compute_norm(spine, bath_tms, n_ch)
+            sce = update_chain_left_env(
+                sce, chains[alpha][j], H.chain_mpos[alpha][j + 1])
+        e_chains += float(sce.ravel()[0].real)
 
     return (e_spine + e_chains) / max(norm_sq, 1e-30)
-
-
-def _build_norm_spine_left_envs(spine, bath_tms, n_ch):
-    """Spine overlap left envs (no MPO). Shape: (χ, χ)."""
-    envs = [jnp.ones((1, 1))]
-    for i in range(n_ch):
-        S = spine[i]
-        tm = bath_tms[i]
-        L = envs[-1]
-        if i == 0:
-            if S.ndim == 3:
-                new = jnp.einsum("prb,bB,pRB->rR", S, tm, jnp.conj(S))
-            else:
-                new = jnp.einsum("db,bB,dB->", S, tm, jnp.conj(S)).reshape(1, 1)
-        elif S.ndim == 3:
-            # Right endpoint
-            new = jnp.einsum("lL,lpb,bB,LpB->", L, S, tm, jnp.conj(S)).reshape(1, 1)
-        else:
-            new = jnp.einsum("lL,lprb,bB,LpRB->rR", L, S, tm, jnp.conj(S))
-        envs.append(new)
-    return envs  # length n_ch + 1
-
-
-def _build_norm_spine_right_envs(spine, bath_tms, n_ch):
-    """Spine overlap right envs (no MPO). Shape: (χ, χ)."""
-    envs = [None] * (n_ch + 1)
-    envs[n_ch] = jnp.ones((1, 1))
-    for i in range(n_ch - 1, -1, -1):
-        S = spine[i]
-        tm = bath_tms[i]
-        R = envs[i + 1]
-        if i == n_ch - 1:
-            if S.ndim == 3:
-                new = jnp.einsum("lpb,bB,LpB,rR->lL", S, tm, jnp.conj(S), R)
-            else:
-                new = jnp.einsum("db,bB,dB,rR->", S, tm, jnp.conj(S), R).reshape(1, 1)
-        elif i == 0:
-            if S.ndim == 3:
-                new = jnp.einsum("prb,bB,pRB,rR->", S, tm, jnp.conj(S), R).reshape(1, 1)
-            else:
-                new = jnp.einsum("db,bB,dB->", S, tm, jnp.conj(S)).reshape(1, 1)
-        else:
-            new = jnp.einsum("lprb,bB,LpRB,rR->lL", S, tm, jnp.conj(S), R)
-        envs[i] = new
-    return envs
-
-
-def _spine_chain_env_full(S, W_chain_imp, norm_L, norm_R, alpha, n_ch):
-    """Compute chain left env at impurity, using full spine norm envs.
-
-    Unlike compute_spine_chain_env, this does NOT assume spine-isometry.
-    It explicitly contracts with the spine norm environments.
-
-    Returns: (χ_bath, w_chain, χ_bath) chain left env.
-    """
-    W = W_chain_imp[0, :, :, :]  # (d_ket, d_bra, w_chain_r)
-
-    if S.ndim == 4:
-        # Interior: S[spine_l, d, spine_r, bath]
-        return jnp.einsum(
-            "lL,rR,lpdg,pxw,LxRh->gwh",
-            norm_L, norm_R, S, W, jnp.conj(S)
-        )
-    elif alpha == 0:
-        # Left endpoint: S[d, spine_r, bath]
-        return jnp.einsum(
-            "rR,prg,pxw,xRh->gwh",
-            norm_R, S, W, jnp.conj(S)
-        )
-    else:
-        # Right endpoint: S[spine_l, d, bath]
-        return jnp.einsum(
-            "lL,lpg,pxw,Lxh->gwh",
-            norm_L, S, W, jnp.conj(S)
-        )
-
-
-def _compute_norm(spine, bath_tms, n_ch):
-    """Compute <ψ|ψ> via full spine contraction."""
-    envs = _build_norm_spine_left_envs(spine, bath_tms, n_ch)
-    return float(envs[-1].ravel()[0].real)
 
 
 def _right_canonicalize_fork(spine, chains, n_ch, n_bath):
@@ -301,20 +278,7 @@ def _right_canonicalize_fork(spine, chains, n_ch, n_bath):
     for alpha in range(n_ch - 1, 0, -1):
         _move_spine_left(spine, alpha, n_ch)
 
-    # Move center from spine[0] to chain[0]
-    S = spine[0]
-    shape = S.shape
-    mat = S.reshape(-1, shape[-1])
-    Q, R = jnp.linalg.qr(mat)
-    spine[0] = Q.reshape(*shape[:-1], Q.shape[1])
-    chains[0][0] = jnp.tensordot(R, chains[0][0], axes=([1], [0]))
-
-    # Sweep chain[0] outward to put center at tail
-    chain = chains[0]
-    for j in range(n_bath - 1):
-        Q, R = _qr_left(chain[j])
-        chain[j] = Q
-        chain[j + 1] = jnp.tensordot(R, chain[j + 1], axes=([1], [0]))
+    # Center is now at spine[0] (ready for first sweep)
 
 
 def fork_dmrg(ftps: FTPS, H: ForkHamiltonian, config: ForkDMRGConfig) -> ForkDMRGResult:
@@ -328,113 +292,223 @@ def fork_dmrg(ftps: FTPS, H: ForkHamiltonian, config: ForkDMRGConfig) -> ForkDMR
     _right_canonicalize_fork(spine, chains, n_ch, n_bath)
 
     energies = []
+    best_energy = float('inf')
 
     for sweep in range(config.num_sweeps):
         _do_sweep(spine, chains, H, n_ch, n_bath, config, direction="right")
-        energies.append(_total_energy(spine, chains, H, n_ch, n_bath))
+        e_r = _total_energy(spine, chains, H, n_ch, n_bath)
+        energies.append(e_r)
+        best_energy = min(best_energy, e_r)
+
         _do_sweep(spine, chains, H, n_ch, n_bath, config, direction="left")
-        energies.append(_total_energy(spine, chains, H, n_ch, n_bath))
+        e_l = _total_energy(spine, chains, H, n_ch, n_bath)
+        energies.append(e_l)
+        best_energy = min(best_energy, e_l)
+
         if config.verbose:
-            print(f"Sweep {sweep+1}: E = {energies[-1]:.10f}")
-        if len(energies) > 2 and abs(energies[-1] - energies[-3]) < config.convergence_tol:
+            print(f"Sweep {sweep+1}: E = {best_energy:.10f}")
+        if sweep > 0 and abs(best_energy - energies[-4 if len(energies) >= 4 else 0]) < config.convergence_tol:
             break
 
     result_ftps = _rebuild_ftps(ftps, spine, chains)
     return ForkDMRGResult(
-        energy=energies[-1] if energies else 0.0,
+        energy=best_energy,
         energies=energies,
         ftps=result_ftps,
-        converged=len(energies) > 2 and abs(energies[-1] - energies[-3]) < config.convergence_tol,
+        converged=sweep > 0 and abs(best_energy - energies[-4 if len(energies) >= 4 else 0]) < config.convergence_tol,
     )
+
+
+def _push_center_to_chain_tail(spine, chains, alpha, n_bath):
+    """Move center from impurity to chain tail by left-canonicalizing."""
+    S = spine[alpha]
+    shape = S.shape
+    mat = S.reshape(-1, shape[-1])
+    Q, R = jnp.linalg.qr(mat)
+    spine[alpha] = Q.reshape(*shape[:-1], Q.shape[1])
+    chains[alpha][0] = jnp.tensordot(R, chains[alpha][0], axes=([1], [0]))
+    chain = chains[alpha]
+    for j in range(n_bath - 1):
+        Q, R = _qr_left(chain[j])
+        chain[j] = Q
+        chain[j + 1] = jnp.tensordot(R, chain[j + 1], axes=([1], [0]))
+
+
+def _push_center_to_chain_head(spine, chains, alpha):
+    """Move center from impurity to chain[0] via QR on bath bond."""
+    S = spine[alpha]
+    shape = S.shape
+    mat = S.reshape(-1, shape[-1])
+    Q, R = jnp.linalg.qr(mat)
+    spine[alpha] = Q.reshape(*shape[:-1], Q.shape[1])
+    chains[alpha][0] = jnp.tensordot(R, chains[alpha][0], axes=([1], [0]))
+
+
+def _pull_center_to_impurity(spine, chains, alpha, n_bath):
+    """Move center from chain tail back to impurity by right-canonicalizing."""
+    chain = chains[alpha]
+    for j in range(n_bath - 1, 0, -1):
+        L, Q = _qr_right(chain[j])
+        chain[j] = Q
+        chain[j - 1] = jnp.einsum("...a,ab->...b", chain[j - 1], L)
+    L, Q = _qr_right(chain[0])
+    chain[0] = Q
+    spine[alpha] = jnp.tensordot(spine[alpha], L, axes=([-1], [0]))
+
+
+def _build_impurity_envs(S_shape, L_spine, W_spine, R_spine, W_chain_imp, R_bath, position):
+    """Build combined L, W, R environments for single-pass impurity matvec.
+
+    Merges spine and chain MPO contributions into one set of environments
+    for use with ``bath_site_matvec``.  The impurity tensor is treated as
+    S_eff[left, d, right] where ``right = spine_r ⊗ bath`` (product space).
+
+    The combined MPO is block-diagonal:
+        W_comb = [[W_spine, 0], [0, Wc]]
+    and the combined right env embeds R_spine ⊗ I_bath and I_spine ⊗ R_bath
+    into the corresponding blocks.
+
+    Returns (L_comb, W_comb, R_comb, eff_shape).
+    """
+    d = W_spine.shape[1]
+    Wc = W_chain_imp[0]  # squeeze w_l=1: (d_ket, d_bra, w_c_r)
+    w_s_l, w_s_r = W_spine.shape[0], W_spine.shape[3]
+    w_c_r = Wc.shape[2]
+    w_l = w_s_l + 1
+    w_r = w_s_r + w_c_r
+
+    # --- Combined MPO ---
+    W_comb = jnp.zeros((w_l, d, d, w_r))
+    W_comb = W_comb.at[:w_s_l, :, :, :w_s_r].set(W_spine)
+    W_comb = W_comb.at[w_s_l, :, :, w_s_r:].set(Wc)
+
+    # Determine spine_r and bath dimensions
+    if position == "left":          # S[d, sr, b]
+        chi_sr, chi_b = S_shape[1], S_shape[2]
+    elif position == "right":       # S[sl, d, b]  (spine_r trivial)
+        chi_sr, chi_b = 1, S_shape[2]
+    elif position == "interior":    # S[sl, d, sr, b]
+        chi_sr, chi_b = S_shape[2], S_shape[3]
+    else:                           # single: S[d, b]
+        chi_sr, chi_b = 1, S_shape[1]
+
+    chi_right = chi_sr * chi_b
+
+    # --- Combined left env ---
+    if position in ("left", "single"):
+        chi_sl = 1
+        L_comb = jnp.zeros((1, w_l, 1))
+        L_comb = L_comb.at[0, :w_s_l, 0].set(L_spine[0, :, 0])
+        L_comb = L_comb.at[0, w_s_l, 0].set(1.0)
+    else:
+        chi_sl = S_shape[0]
+        L_comb = jnp.zeros((chi_sl, w_l, chi_sl))
+        L_comb = L_comb.at[:, :w_s_l, :].set(L_spine)
+        L_comb = L_comb.at[:, w_s_l, :].set(jnp.eye(chi_sl))
+
+    # --- Combined right env: R_spine ⊗ I_bath  ⊕  I_spine ⊗ R_bath ---
+    # R_bath from update_chain_right_env has convention [d_ket_side, w, d_bra_side].
+    # Transpose so third index = d_ket_side, matching R_spine convention
+    # (bath_site_matvec reads B from R's third index).
+    R_bath_T = R_bath.transpose(2, 1, 0)
+    spine_block = jnp.einsum('awb,cd->acwbd', R_spine, jnp.eye(chi_b))
+    spine_block = spine_block.reshape(chi_right, w_s_r, chi_right)
+    chain_block = jnp.einsum('ac,bwd->abwcd', jnp.eye(chi_sr), R_bath_T)
+    chain_block = chain_block.reshape(chi_right, w_c_r, chi_right)
+    R_comb = jnp.concatenate([spine_block, chain_block], axis=1)
+
+    eff_shape = (chi_sl, d, chi_right)
+    return L_comb, W_comb, R_comb, eff_shape
 
 
 def _do_sweep(spine, chains, H, n_ch, n_bath, config, direction="right"):
     """One directional sweep with incremental spine environments.
 
-    direction="right": alpha 0→2M-1, chains inward, spine right
-    direction="left":  alpha 2M-1→0, chains outward, spine left
+    Center management:
+      Right sweep: for each channel, push center from impurity to chain tail,
+        sweep chain inward (center → impurity), optimize impurity, QR right.
+      Left sweep: for each channel, optimize impurity (center there), push
+        center to chain head, sweep chain outward, pull center back to
+        impurity, QR left.
     """
     from ftn.fork_env import _update_spine_left_env, _update_spine_right_env
 
-    # Pre-build bath TMs for all channels (cheap)
     bath_tms = [_bath_tm(chains[a]) for a in range(n_ch)]
 
     if direction == "right":
-        # Pre-build spine RIGHT envs (from the un-optimized state)
         spine_r_envs = build_spine_right_envs(spine, H.spine_mpo, bath_tms)
-        # Incremental spine left env, starting trivial
-        w_left = H.spine_mpo[0].shape[0]
-        spine_l_env = jnp.ones((1, w_left, 1))
+        spine_l_env = jnp.ones((1, H.spine_mpo[0].shape[0], 1))
 
         for alpha in range(n_ch):
             chain_mpo = H.chain_mpos[alpha]
 
-            # --- Sweep bath chain inward ---
-            _sweep_chain(spine, chains, alpha, chain_mpo, H, n_ch, n_bath, config, direction)
+            # Move center from impurity to chain tail
+            _push_center_to_chain_tail(spine, chains, alpha, n_bath)
 
-            # Update bath TM for this channel (chain was modified by sweep)
+            # Sweep chain inward (center: chain tail → impurity)
+            _sweep_chain(spine, chains, alpha, chain_mpo, H, n_ch, n_bath, config, "right")
+
             bath_tms[alpha] = _bath_tm(chains[alpha])
 
-            # --- Optimize impurity ---
+            # Optimize impurity (center at impurity) — single-pass combined env
             S = spine[alpha]
             R_spine = spine_r_envs[alpha]
-
-            # Build R_bath: contract chain[0] with chain right envs
             chain_r_envs = build_chain_right_envs(chains[alpha], chain_mpo)
             R_bath = update_chain_right_env(chain_r_envs[0], chains[alpha][0], chain_mpo[1])
+            pos = _spine_position(alpha, n_ch)
+            L_c, W_c, R_c, eff = _build_impurity_envs(
+                S.shape, spine_l_env, H.spine_mpo[alpha], R_spine, chain_mpo[0], R_bath, pos)
 
-            def mv(v, _s=S.shape, _Ls=spine_l_env, _Ws=H.spine_mpo[alpha],
-                   _Rs=R_spine, _Wc=chain_mpo[0], _Rb=R_bath):
-                return impurity_matvec(v, _s, _Ls, _Ws, _Rs, _Wc, _Rb)
+            def mv(v, _s=eff, _L=L_c, _W=W_c, _R=R_c):
+                return bath_site_matvec(v, _s, _L, _W, _R)
 
             energy, gs = _lanczos_ground(mv, S.ravel(), config.lanczos_max_iter, config.lanczos_tol)
             spine[alpha] = gs.reshape(S.shape)
 
-            # --- QR: move center to spine right ---
             if alpha < n_ch - 1:
                 _move_spine_right(spine, alpha, n_ch)
 
-            # Update spine left env (using the optimized+QR'd tensor)
             pos = "left" if alpha == 0 else ("right" if alpha == n_ch - 1 else "interior")
             spine_l_env = _update_spine_left_env(
                 spine_l_env, spine[alpha], H.spine_mpo[alpha], bath_tms[alpha], position=pos
             )
 
     else:  # direction == "left"
-        # Pre-build spine LEFT envs
         spine_l_envs = build_spine_left_envs(spine, H.spine_mpo, bath_tms)
-        # Incremental spine right env
-        w_right = H.spine_mpo[-1].shape[3]
-        spine_r_env = jnp.ones((1, w_right, 1))
+        spine_r_env = jnp.ones((1, H.spine_mpo[-1].shape[3], 1))
 
         for alpha in range(n_ch - 1, -1, -1):
             chain_mpo = H.chain_mpos[alpha]
 
-            # --- Sweep bath chain outward ---
-            _sweep_chain(spine, chains, alpha, chain_mpo, H, n_ch, n_bath, config, direction)
-
-            # Update bath TM
-            bath_tms[alpha] = _bath_tm(chains[alpha])
-
-            # --- Optimize impurity ---
+            # Optimize impurity first (center at spine[alpha]) — single-pass
             S = spine[alpha]
             L_spine = spine_l_envs[alpha]
-
             chain_r_envs = build_chain_right_envs(chains[alpha], chain_mpo)
             R_bath = update_chain_right_env(chain_r_envs[0], chains[alpha][0], chain_mpo[1])
+            pos = _spine_position(alpha, n_ch)
+            L_c, W_c, R_c, eff = _build_impurity_envs(
+                S.shape, L_spine, H.spine_mpo[alpha], spine_r_env, chain_mpo[0], R_bath, pos)
 
-            def mv(v, _s=S.shape, _Ls=L_spine, _Ws=H.spine_mpo[alpha],
-                   _Rs=spine_r_env, _Wc=chain_mpo[0], _Rb=R_bath):
-                return impurity_matvec(v, _s, _Ls, _Ws, _Rs, _Wc, _Rb)
+            def mv(v, _s=eff, _L=L_c, _W=W_c, _R=R_c):
+                return bath_site_matvec(v, _s, _L, _W, _R)
 
             energy, gs = _lanczos_ground(mv, S.ravel(), config.lanczos_max_iter, config.lanczos_tol)
             spine[alpha] = gs.reshape(S.shape)
 
-            # --- QR: move center to spine left ---
+            # Move center from impurity to chain[0]
+            _push_center_to_chain_head(spine, chains, alpha)
+
+            # Sweep chain outward (center: chain[0] → chain tail)
+            _sweep_chain(spine, chains, alpha, chain_mpo, H, n_ch, n_bath, config, "left")
+
+            # Move center from chain tail back to impurity
+            _pull_center_to_impurity(spine, chains, alpha, n_bath)
+
+            bath_tms[alpha] = _bath_tm(chains[alpha])
+
             if alpha > 0:
                 _move_spine_left(spine, alpha, n_ch)
 
-            # Update spine right env
             pos = "left" if alpha == 0 else ("right" if alpha == n_ch - 1 else "interior")
             spine_r_env = _update_spine_right_env(
                 spine_r_env, spine[alpha], H.spine_mpo[alpha], bath_tms[alpha], position=pos
@@ -543,17 +617,12 @@ def _optimize_impurity(spine, chains, alpha, H, n_ch, n_bath, config):
     # contract bath site 0 with r_envs[0] to get the env at the impurity-bath boundary.
     chain = chains[alpha]
     R_bath = update_chain_right_env(r_envs[0], chain[0], chain_mpo[1])
-    # R_bath has shape (chi_bath, w_chain_0_left, chi_bath)
-    # But w_chain_0_left = w at the left boundary of bath site 0 = chain_mpo[1].shape[0]
-    # The impurity's chain MPO is chain_mpo[0] with w_left=1.
-    # So R_bath should have MPO dim = chain_mpo[0].shape[3] (w_right of impurity MPO).
-    # Actually update_chain_right_env uses chain_mpo[1] which is the MPO for bath site 0.
-    # The result has MPO dim = chain_mpo[1].shape[0] = w_left of bath MPO 0.
-    # This should equal chain_mpo[0].shape[3] = w_right of impurity MPO. Yes, they're the same bond.
+    pos = _spine_position(alpha, n_ch)
+    L_c, W_c, R_c, eff = _build_impurity_envs(
+        S.shape, L_spine, H.spine_mpo[alpha], R_spine, chain_mpo[0], R_bath, pos)
 
-    def mv(v, _s=S.shape, _Ls=L_spine, _Ws=H.spine_mpo[alpha], _Rs=R_spine,
-           _Wc=chain_mpo[0], _Rb=R_bath):
-        return impurity_matvec(v, _s, _Ls, _Ws, _Rs, _Wc, _Rb)
+    def mv(v, _s=eff, _L=L_c, _W=W_c, _R=R_c):
+        return bath_site_matvec(v, _s, _L, _W, _R)
 
     energy, gs = _lanczos_ground(mv, S.ravel(), config.lanczos_max_iter, config.lanczos_tol)
     spine[alpha] = gs.reshape(S.shape)

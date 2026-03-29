@@ -143,18 +143,8 @@ def compute_spine_chain_env(S, W_chain_imp):
 
     ndim = S.ndim
     if ndim == 2:
-        # Degenerate: S[d, bath]
-        # env[b, x, c] = sum_{d, d'} S[d', b] * W[d, d', x] * S[d, c]
         return jnp.einsum("qb,pqx,pc->bxc", S, W, S)
     elif ndim == 3:
-        # Endpoint: S has shape (a, d, bath) or (d, a, bath).
-        # The bath index is the last one.  The other two are either
-        # (d, spine_r) for left endpoint or (spine_l, d) for right endpoint.
-        # In either case the non-bath, non-physical index gets contracted
-        # between bra and ket.
-        #
-        # We need to figure out which axis is physical (dim matches W's d).
-        # Physical dim = W.shape[0] (= d_ket = d_bra).
         d = W.shape[0]
         if S.shape[0] == d and S.shape[1] != d:
             # Left endpoint: S[d, spine_r, bath]
@@ -163,13 +153,6 @@ def compute_spine_chain_env(S, W_chain_imp):
             # Right endpoint: S[spine_l, d, bath]
             return jnp.einsum("lqb,pqx,lpc->bxc", S, W, S)
         else:
-            # Ambiguous (d == spine_dim). Use position convention:
-            # For 3-leg impurity tensors, the ordering from FTPS tells us:
-            #   left endpoint (alpha=0):  (d, spine_r, bath)
-            #   right endpoint:           (spine_l, d, bath)
-            # We'll try left endpoint first (d first).
-            # Actually, if both dims equal d, it doesn't matter for the
-            # contraction since we sum over the "other" index with identity.
             return jnp.einsum("qrb,pqx,prc->bxc", S, W, S)
     elif ndim == 4:
         # Interior: S[spine_l, d, spine_r, bath]
