@@ -1,7 +1,7 @@
 [project]
-name = "ftn"
+name = "tenax-ftn"
 version = "0.1.0"
-description = "Fork Tensor Network impurity solver"
+description = "Fork Tensor Network impurity solver built on Tenax"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

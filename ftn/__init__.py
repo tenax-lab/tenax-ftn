@@ -1,4 +1,4 @@
-"""Fork Tensor Network impurity solver."""
+"""tenax-ftn: Fork Tensor Network impurity solver built on Tenax."""
 from ftn.solver import AIMSolver, SolverResult
 from ftn.bath import discretize_bath
 from ftn.hamiltonian import build_aim_mpo, aim_site_ordering
