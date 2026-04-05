@@ -4,14 +4,15 @@ import numpy as np
 import pytest
 from ftn.greens_function import apply_operator_to_mps, mps_overlap, compute_greens_function
 from ftn.hamiltonian import build_aim_mpo, aim_site_ordering
-from tenax import build_random_mps, dmrg, DMRGConfig, fermion_site_ops, TensorNetwork
+import jax
+from tenax import FiniteMPS, dmrg, DMRGConfig, fermion_site_ops, TensorNetwork
 
 
 class TestApplyOperator:
     def test_number_operator_preserves_structure(self):
         """Applying N operator should return valid MPS."""
         L = 4
-        mps = build_random_mps(L, physical_dim=2, bond_dim=4, seed=0)
+        mps = FiniteMPS.random(L, d=2, chi=4, key=jax.random.PRNGKey(0))
         ops = fermion_site_ops()
         new_mps = apply_operator_to_mps(mps, ops["N"], site=1)
         assert isinstance(new_mps, TensorNetwork)
@@ -20,7 +21,7 @@ class TestApplyOperator:
     def test_creation_with_jw(self):
         """Applying c† with JW string should return valid MPS."""
         L = 4
-        mps = build_random_mps(L, physical_dim=2, bond_dim=4, seed=0)
+        mps = FiniteMPS.random(L, d=2, chi=4, key=jax.random.PRNGKey(0))
         ops = fermion_site_ops()
         new_mps = apply_operator_to_mps(mps, ops["Cd"], site=2, jw_string=True)
         assert isinstance(new_mps, TensorNetwork)
@@ -29,14 +30,14 @@ class TestApplyOperator:
 class TestMPSOverlap:
     def test_norm_positive(self):
         """<psi|psi> should be positive."""
-        mps = build_random_mps(4, physical_dim=2, bond_dim=4, seed=0)
+        mps = FiniteMPS.random(4, d=2, chi=4, key=jax.random.PRNGKey(0))
         overlap = mps_overlap(mps, mps)
         assert overlap.real > 0
 
     def test_orthogonal_states(self):
         """Different random MPS should have small overlap relative to norms."""
-        mps1 = build_random_mps(4, physical_dim=2, bond_dim=4, seed=0)
-        mps2 = build_random_mps(4, physical_dim=2, bond_dim=4, seed=99)
+        mps1 = FiniteMPS.random(4, d=2, chi=4, key=jax.random.PRNGKey(0))
+        mps2 = FiniteMPS.random(4, d=2, chi=4, key=jax.random.PRNGKey(99))
         n1 = mps_overlap(mps1, mps1)
         n2 = mps_overlap(mps2, mps2)
         o12 = mps_overlap(mps1, mps2)
@@ -57,7 +58,7 @@ class TestNoninteractingGreensFn:
         ordering = aim_site_ordering(n_bath)
         L = ordering["L"]
 
-        mps_init = build_random_mps(L, physical_dim=2, bond_dim=8, seed=42)
+        mps_init = FiniteMPS.random(L, d=2, chi=8, key=jax.random.PRNGKey(42))
         config = DMRGConfig(max_bond_dim=32, num_sweeps=12, convergence_tol=1e-10)
         result = dmrg(mpo, mps_init, config)
 
@@ -87,7 +88,7 @@ class TestNoninteractingGreensFn:
         ordering = aim_site_ordering(n_bath)
         L = ordering["L"]
 
-        mps_init = build_random_mps(L, physical_dim=2, bond_dim=8, seed=42)
+        mps_init = FiniteMPS.random(L, d=2, chi=8, key=jax.random.PRNGKey(42))
         config = DMRGConfig(max_bond_dim=32, num_sweeps=10, convergence_tol=1e-10)
         result = dmrg(mpo, mps_init, config)
 
