@@ -6,7 +6,8 @@ import numpy as np
 from ftn.bath import discretize_bath
 from ftn.hamiltonian import build_aim_mpo, aim_site_ordering
 from ftn.greens_function import compute_greens_function
-from tenax import build_random_mps, dmrg, DMRGConfig
+import jax
+from tenax import FiniteMPS, dmrg, DMRGConfig
 
 
 class SolverResult(NamedTuple):
@@ -57,8 +58,8 @@ class AIMSolver:
         L = ordering["L"]
 
         # 3. DMRG ground state
-        mps_init = build_random_mps(
-            L, physical_dim=2, bond_dim=min(8, self.max_bond_dim), seed=self.seed
+        mps_init = FiniteMPS.random(
+            L, d=2, chi=min(8, self.max_bond_dim), key=jax.random.PRNGKey(self.seed)
         )
         config = DMRGConfig(
             max_bond_dim=self.max_bond_dim,

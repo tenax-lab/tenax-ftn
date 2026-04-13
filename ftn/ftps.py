@@ -26,7 +26,7 @@ _OUT = FlowDirection.OUT
 
 def _make_index(dim: int, flow: FlowDirection, label: str) -> TensorIndex:
     """Create a TensorIndex with trivial U1 symmetry (all charges zero)."""
-    return TensorIndex(U1Symmetry(), np.zeros(dim, dtype=int), flow, label)
+    return TensorIndex.from_charges(U1Symmetry(), np.zeros(dim, dtype=int), flow, label)
 
 
 def _spine_label(alpha: int) -> str:

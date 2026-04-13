@@ -11,7 +11,8 @@ import matplotlib.pyplot as plt
 from ftn.bath import discretize_bath
 from ftn.hamiltonian import build_aim_mpo, aim_site_ordering
 from ftn.greens_function import compute_greens_function
-from tenax import build_random_mps, dmrg, DMRGConfig, fermion_site_ops
+import jax
+from tenax import FiniteMPS, dmrg, DMRGConfig, fermion_site_ops
 
 
 # ------------------------------------------------------------------ #
@@ -120,7 +121,7 @@ def run_validation():
     print(f"ED sum rule: {np.trapezoid(A_ed, omega):.4f}")
 
     # --- DMRG + TDVP + ESPRIT ---
-    mps = build_random_mps(L, physical_dim=2, bond_dim=8, seed=42)
+    mps = FiniteMPS.random(L, d=2, chi=8, key=jax.random.PRNGKey(42))
     config = DMRGConfig(max_bond_dim=32, num_sweeps=20, convergence_tol=1e-12)
     result = dmrg(mpo, mps, config)
     print(f"\nDMRG energy: {result.energy:.8f}")

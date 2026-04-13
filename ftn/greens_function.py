@@ -155,7 +155,7 @@ def mps_overlap(bra: TensorNetwork, ket: TensorNetwork) -> complex:
             else:
                 tm = jnp.einsum("ab,apr,bps->rs", tm, A_ket, A_bra)
 
-    return complex(tm)
+    return complex(jnp.squeeze(tm))
 
 
 # ------------------------------------------------------------------ #

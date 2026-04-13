@@ -723,7 +723,7 @@ def _rebuild_ftps(ftps_template, spine, chains):
         for ax, idx in enumerate(old_t.indices):
             from tenax import TensorIndex, U1Symmetry, FlowDirection
             new_charges = np.zeros(new_data.shape[ax], dtype=np.int32)
-            new_indices.append(TensorIndex(U1Symmetry(), new_charges, idx.flow, idx.label))
+            new_indices.append(TensorIndex.from_charges(U1Symmetry(), new_charges, idx.flow, idx.label))
         tn.add_node(("imp", alpha), DenseTensor(new_data, tuple(new_indices)))
 
     # Copy bath tensors
@@ -735,7 +735,7 @@ def _rebuild_ftps(ftps_template, spine, chains):
             for ax, idx in enumerate(old_t.indices):
                 from tenax import TensorIndex, U1Symmetry, FlowDirection
                 new_charges = np.zeros(new_data.shape[ax], dtype=np.int32)
-                new_indices.append(TensorIndex(U1Symmetry(), new_charges, idx.flow, idx.label))
+                new_indices.append(TensorIndex.from_charges(U1Symmetry(), new_charges, idx.flow, idx.label))
             tn.add_node(("bath", alpha, j), DenseTensor(new_data, tuple(new_indices)))
 
     # Connect bonds by shared labels

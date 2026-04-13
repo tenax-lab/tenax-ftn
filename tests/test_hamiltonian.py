@@ -3,7 +3,8 @@ import numpy as np
 import jax.numpy as jnp
 import pytest
 from ftn.hamiltonian import build_aim_mpo, aim_site_ordering
-from tenax import dmrg, DMRGConfig, build_random_mps, expectation_value, fermion_site_ops
+import jax
+from tenax import dmrg, DMRGConfig, FiniteMPS, expectation_value, fermion_site_ops
 
 
 class TestSiteOrdering:
@@ -48,7 +49,7 @@ class TestBuildAIMMPO:
         exact_energy = 2.0 * np.sum(eigvals[eigvals < 0])  # factor 2 for spin
 
         # DMRG
-        mps = build_random_mps(L, physical_dim=2, bond_dim=8, seed=42)
+        mps = FiniteMPS.random(L, d=2, chi=8, key=jax.random.PRNGKey(42))
         config = DMRGConfig(max_bond_dim=32, num_sweeps=10, convergence_tol=1e-10)
         result = dmrg(mpo, mps, config)
 
@@ -73,7 +74,7 @@ class TestBuildAIMMPO:
         mpo = build_aim_mpo(epsilon_0=epsilon_0, U=U,
                             epsilons=epsilons, hoppings=hoppings)
         L = 2 * (n_bath + 1)
-        mps = build_random_mps(L, physical_dim=2, bond_dim=16, seed=42)
+        mps = FiniteMPS.random(L, d=2, chi=16, key=jax.random.PRNGKey(42))
         config = DMRGConfig(max_bond_dim=64, num_sweeps=15, convergence_tol=1e-10)
         result = dmrg(mpo, mps, config)
 
